@@ -194,12 +194,21 @@ an installed `hey`. CLI compatibility is checked against its source and
 fixtures. Authenticated validation is a separate human check; attachment and
 mark-read user testing remain outstanding.
 
-`make bootstrap` installs checksum-pinned `markdown-mode` 2.8 and
-`package-lint` 0.26 under `test/tmp`. To use an existing Markdown installation,
-pass `MARKDOWN_MODE_DIR=/path/to/markdown-mode-2.8`. For an offline bootstrap,
-set `MARKDOWN_MODE_ARCHIVE` and `PACKAGE_LINT_ARCHIVE` to the archives specified
-in `tools/bootstrap.el`; checksum verification still applies. Set `EMACS` to
-choose an Emacs executable.
+`make bootstrap` installs `markdown-mode` 2.8 and caches the lint tools under
+`test/tmp`. We pin `package-lint`, its Emacs compatibility data, and
+`melpazoid` by commit and SHA-256 in `tools/common.el`. When updating a pin,
+update the matching checksums and start with an empty lint cache.
+
+`make lint` runs Checkdoc, `package-lint`, and the Emacs Lisp declaration,
+common, and optional style checks from `melpazoid` on all three libraries.
+Diagnostics fail the build. Review the MELPA recipe and its file list
+separately when submitting a package.
+
+For an offline build, set `MARKDOWN_MODE_ARCHIVE` to the pinned tar file
+and `HEY_LINT_DIR` to a copy of `test/tmp/downloads/lint` from a completed
+bootstrap. The build verifies the checksums before use. To use an existing
+Markdown installation, pass `MARKDOWN_MODE_DIR=/path/to/markdown-mode-2.8`.
+Set `EMACS` to choose an Emacs executable.
 
 Individual targets are `test`, `compile`, `lint`, `operation-check`, `package`,
 and `install-check`; `read-only-check` remains an alias for `operation-check`.

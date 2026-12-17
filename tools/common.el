@@ -36,9 +36,8 @@ When REQUIRED is non-nil, signal an error if NAME is unset."
      (required
       (error "%s must be set" name)))))
 
-(defun hey-build-initialize-packages (&optional need-package-lint)
-  "Initialize isolated dependencies.
-When NEED-PACKAGE-LINT is non-nil, require `package-lint' as well."
+(defun hey-build-initialize-packages ()
+  "Initialize isolated dependencies."
   (setq package-enable-at-startup nil
         package-user-dir
         (expand-file-name
@@ -49,11 +48,7 @@ When NEED-PACKAGE-LINT is non-nil, require `package-lint' as well."
                (hey-build-environment-directory "MARKDOWN_MODE_DIR")))
     (add-to-list 'load-path markdown-directory))
   (unless (locate-library "markdown-mode")
-    (error "markdown-mode is unavailable; run make bootstrap"))
-  (when need-package-lint
-    (unless (locate-library "package-lint")
-      (error "package-lint is unavailable; run make bootstrap"))
-    (require 'package-lint)))
+    (error "markdown-mode is unavailable; run make bootstrap")))
 
 (defun hey-build-runtime-files ()
   "Return the ordered explicit runtime package file allowlist."
@@ -69,6 +64,48 @@ When NEED-PACKAGE-LINT is non-nil, require `package-lint' as well."
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file)
     (secure-hash 'sha256 (current-buffer))))
+
+(defun hey-build-verify-file (file digest &optional url)
+  "Verify local FILE against DIGEST, fetching from URL only when missing."
+  (when (file-remote-p file)
+    (error "Build dependency must be local: %s" file))
+  (if (file-readable-p file)
+      (unless (equal (hey-build-file-sha256 file) digest)
+        (error "Build dependency failed its SHA-256 check: %s" file))
+    (unless url (error "Missing build dependency: %s" file))
+    (make-directory (file-name-directory file) t)
+    (let ((temp (make-temp-file (concat file "-"))))
+      (unwind-protect
+          (progn
+            (message "Downloading %s" url)
+            (url-copy-file url temp t)
+            (unless (equal (hey-build-file-sha256 temp) digest)
+              (error "Download failed its SHA-256 check: %s" url))
+            (rename-file temp file))
+        (when (file-exists-p temp) (delete-file temp))))))
+
+(defconst hey-build-lint-sources
+  '(("purcell/package-lint" "1865be780a16098f972fef50a52b21ca6ee04df9"
+     ("package-lint.el" "36b039a97d69ae251fc69244d7ad13063c43cfcc2cd0a47c60b8e9702991872b")
+     ("data/compat-symbols" "69a3afd1c79a47624c6339b6e84962030f141e4fec4bb2e018a497b499757158")
+     ("data/stdlib-changes" "ca1ef7f0149ebcfedeeb4ecfa5a9923ca407d3a1e1a922ae0ba6f9b3e8cdf139"))
+    ("riscy/melpazoid" "fa703cf506963e59cc99c27f50718488aab0ecaa"
+     ("melpazoid/melpazoid.el" "d30a98f10a88ecb9c13110c90233bfac1f28fd44ac7fb60b0536aeb73005d070")))
+  "Pin each GitHub repository to a commit and (path SHA-256) pairs.")
+
+(defun hey-build-lint-directory (&optional download)
+  "Return the verified lint directory, fetching missing files with DOWNLOAD.
+An explicit HEY_LINT_DIR always uses local files only."
+  (let* ((local (hey-build-environment-directory "HEY_LINT_DIR"))
+         (root (or local (hey-build-path "test/tmp/downloads/lint"))))
+    (pcase-dolist (`(,repo ,commit . ,files) hey-build-lint-sources)
+      (pcase-dolist (`(,path ,digest) files)
+        (hey-build-verify-file
+         (expand-file-name path root) digest
+         (when (and download (not local))
+           (format "https://raw.githubusercontent.com/%s/%s/%s"
+                   repo commit path)))))
+    root))
 
 (provide 'hey-build-common)
 ;;; common.el ends here

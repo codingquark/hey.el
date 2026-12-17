@@ -68,7 +68,7 @@
           (package-generate-description-file description temporary)
           (replace-regexp-in-string
            "\\`;;; Generated package description from [^\n]+"
-           ";;; Generated package description from hey.el  -*- no-byte-compile: t -*-"
+           ";;; Generated from hey.el  -*- lexical-binding: t; no-byte-compile: t -*-"
            (hey-build-file-bytes temporary) t t))
       (when (file-exists-p temporary)
         (delete-file temporary)))))

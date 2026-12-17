@@ -27,7 +27,7 @@ jobs:
         with:
           version: ${{ matrix.emacs }}
 
-      - name: Install markdown-mode 2.8 and package-lint
+      - name: Prepare pinned markdown-mode, package-lint, and melpazoid
         run: make bootstrap
 
       - name: Run complete isolated gate
