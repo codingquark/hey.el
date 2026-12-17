@@ -4,7 +4,7 @@
 ;; SPDX-License-Identifier: MIT
 
 ;; Author: Dhavan Vaidya <456712+codingquark@users.noreply.github.com>
-;; Assisted-by: Codex:gpt-5
+;; Assisted-by: Codex:gpt-5, gpt-6
 ;; Keywords: mail
 ;; URL: https://github.com/codingquark/hey.el
 
@@ -373,6 +373,8 @@ and whose cdr lists the components that still need to be created."
       ;; Resolve trusted system aliases (for example macOS /var) once, then
       ;; operate only on the canonical path.
       (hey-cli--verify-working-tree directory)
+      (when (and missing (hey-cli--unsafe-working-ancestor directory))
+        (error "HEY working directory would be inside a project"))
       (dolist (component missing)
         (setq directory
               (file-name-as-directory (expand-file-name component directory)))
@@ -536,19 +538,27 @@ server data."
                       (7 . api) (8 . ambiguous))
              'cli-exit))
 
-(defun hey-cli--delete-request-buffers (request)
-  "Delete REQUEST's private processes and capture buffers."
-  (dolist (process (list (hey-cli--request-process request)
-                         (hey-cli--request-stderr-process request)))
-    (when (processp process)
-      (ignore-errors (delete-process process))))
-  (dolist (buffer (list (hey-cli--request-stdout-buffer request)
-                        (hey-cli--request-stderr-buffer request)))
-    (when (buffer-live-p buffer)
-      (kill-buffer buffer)))
-  (when-let* ((finalizer (hey-cli--request-finalizer request)))
+(defun hey-cli--finalize-request (request)
+  "Release REQUEST's resources once its process has stopped."
+  (when-let* ((finalizer (hey-cli--request-finalizer request))
+              ((not (process-live-p (hey-cli--request-process request)))))
     (setf (hey-cli--request-finalizer request) nil)
     (funcall finalizer)))
+
+(defun hey-cli--delete-request-buffers (request)
+  "Delete REQUEST's private processes and capture buffers."
+  (let ((process (hey-cli--request-process request))
+        (stderr (hey-cli--request-stderr-process request)))
+    ;; Forget even exited processes when `delete-exited-processes' is nil.
+    (unwind-protect
+        (unwind-protect
+            (when (processp process) (delete-process process))
+          (when (processp stderr) (delete-process stderr)))
+      (dolist (buffer (list (hey-cli--request-stdout-buffer request)
+                            (hey-cli--request-stderr-buffer request)))
+        (when (buffer-live-p buffer)
+          (kill-buffer buffer)))
+      (hey-cli--finalize-request request))))
 
 (defun hey-cli--remove-kill-hook (request)
   "Remove REQUEST's owner-buffer kill hook."
@@ -595,7 +605,17 @@ CATEGORY and EXIT-STATUS are used only for redacted diagnostics."
   (when (timerp (hey-cli--request-timer request))
     (cancel-timer (hey-cli--request-timer request)))
   (hey-cli--remove-kill-hook request)
-  (hey-cli--delete-request-buffers request))
+  (condition-case err
+      (hey-cli--delete-request-buffers request)
+    (error
+     (unless (process-live-p process)
+       (signal (car err) (cdr err)))
+     ;; The writer survived deletion.  Its normal sentinel now suppresses
+     ;; callbacks, so give its eventual exit sole responsibility for staging.
+     (set-process-sentinel process
+                           (lambda (_process _event)
+                             (hey-cli--finalize-request request)))
+     (hey-cli--log (hey-cli--request-operation request) nil 'stop-failed 0))))
 
 (defun hey-cli--capture (request buffer chunk)
   "Capture CHUNK for REQUEST in BUFFER without crossing the byte limit."
@@ -765,13 +785,13 @@ the operating system may otherwise be naming the working directory."
     hey-cli--start-message))
 
 (defun hey-cli--start-process
-    (operation argv owner source-key generation success failure &optional finalizer)
+    (operation argv owner source-key generation success failure &optional take-finalizer)
   "Start one closed OPERATION with ARGV for OWNER.
 
 SOURCE-KEY and GENERATION are retained with the request so the UI can pair the
 returned request with its immutable session state.  SUCCESS receives a parsed
-success envelope.  FAILURE receives a `hey-error'.  FINALIZER releases local
-resources after the process stops, even when callbacks cannot run."
+success envelope.  FAILURE receives a `hey-error'.  Call TAKE-FINALIZER
+to transfer cleanup from the caller to the request before spawning."
   (cond
    ((not (buffer-live-p owner)) nil)
    ((not (hey-cli--owner-default-directory-local-p owner))
@@ -794,7 +814,6 @@ resources after the process stops, even when callbacks cannot run."
                          :generation generation
                          :success success
                          :failure failure
-                         :finalizer finalizer
                          :operation operation
                          :started-at (float-time)
                          :bytes 0))
@@ -803,6 +822,9 @@ resources after the process stops, even when callbacks cannot run."
               (condition-case err
                   (let ((default-directory working-directory)
                         (process-environment (hey-cli--sanitized-environment)))
+                    (when take-finalizer
+                      (setf (hey-cli--request-finalizer request)
+                            (funcall take-finalizer)))
                     (setq stderr-process
                           (make-pipe-process
                            :name (concat name "-stderr")
@@ -847,7 +869,7 @@ resources after the process stops, even when callbacks cannot run."
                   (hey-cli--start-failure-message err executable))
                  nil))
             ;; Nonlocal exits during setup must also terminate the process.
-            (unless setup-complete
+            (unless (or setup-complete (hey-cli--request-completed request))
               (hey-cli--abort-request-setup request process stderr-process))))
       ((hey-cli-executable-missing hey-cli-executable-configured)
        (hey-cli--configuration-failure
@@ -873,18 +895,12 @@ Pair SUCCESS or FAILURE with SOURCE-KEY and GENERATION.  SUCCESS receives
 only the CLI acknowledgment; it does not verify the current read state.
 Run FINALIZER once after the process stops, including failed setup and
 owner death."
-  (let (finalized request)
-    (let ((finish (lambda ()
-                    (unless finalized
-                      (setq finalized t)
-                      (when finalizer (funcall finalizer))))))
-      (unwind-protect
-          (setq request
-                (hey-cli--start-process
-                 'mark-read (hey-cli-build-mark-read account-id posting-id)
-                 owner source-key generation success failure finish))
-        (unless request (funcall finish)))
-      request)))
+  (unwind-protect
+      (hey-cli--start-process
+       'mark-read (hey-cli-build-mark-read account-id posting-id)
+       owner source-key generation success failure
+       (lambda () (prog1 finalizer (setq finalizer nil))))
+    (when finalizer (funcall finalizer))))
 
 (defun hey-cli-attachment-list
     (account-id topic-id owner source-key generation success failure)
@@ -900,20 +916,13 @@ Use SOURCE-KEY and GENERATION to pair SUCCESS or FAILURE with the request."
   "Save ATTACHMENT-ID in ACCOUNT-ID to PATH for OWNER.
 Pair SUCCESS or FAILURE with SOURCE-KEY and GENERATION.  Run FINALIZER once
 after the process stops, including failed setup and owner death."
-  (let ((hey-timeout-seconds hey-attachment-save-timeout-seconds)
-        finalized request)
-    (let ((finish (lambda ()
-                    (unless finalized
-                      (setq finalized t)
-                      (when finalizer (funcall finalizer))))))
-      (unwind-protect
-          (setq request
-                (hey-cli--start-process
-                 'attachment-save
-                 (hey-cli-build-attachment-save account-id attachment-id path)
-                 owner source-key generation success failure finish))
-        (unless request (funcall finish)))
-      request)))
+  (let ((hey-timeout-seconds hey-attachment-save-timeout-seconds))
+    (unwind-protect
+        (hey-cli--start-process
+         'attachment-save (hey-cli-build-attachment-save account-id attachment-id path)
+         owner source-key generation success failure
+         (lambda () (prog1 finalizer (setq finalizer nil))))
+      (when finalizer (funcall finalizer)))))
 
 (defun hey-cli-version (owner source-key generation success failure)
   "Read HEY version for OWNER, tagged SOURCE-KEY and GENERATION.

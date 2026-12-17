@@ -350,6 +350,35 @@ the retry instruction."
             (should (= (length failures) 1)))
         (when (buffer-live-p owner) (kill-buffer owner))))))
 
+(ert-deftest hey-cli-transport-cleans-captures-on-deletion-error ()
+  "Release captures but keep staging until the process stops."
+  (let* ((process (make-pipe-process :name "hey-test-main" :noquery t))
+         (stderr (make-pipe-process :name "hey-test-stderr" :noquery t))
+         (capture (generate-new-buffer " *hey-test-out*"))
+         (delete (symbol-function 'delete-process))
+         (finalized 0)
+         (request (hey-cli--make-request
+                   :process process :stderr-process stderr
+                   :stdout-buffer capture
+                   :finalizer (lambda () (cl-incf finalized)))))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'delete-process)
+                     (lambda (target)
+                       (if (eq target process)
+                           (error "Synthetic deletion failure")
+                         (funcall delete target)))))
+            (should-error (hey-cli--delete-request-buffers request)))
+          (should-not (buffer-live-p capture))
+          (should-not (process-live-p stderr))
+          (should (zerop finalized))
+          (hey-cli--delete-request-buffers request)
+          (should-not (process-live-p process))
+          (should (= finalized 1)))
+      (delete-process process)
+      (delete-process stderr)
+      (when (buffer-live-p capture) (kill-buffer capture)))))
+
 (ert-deftest hey-cli-transport-cleans-captures-after-callback-throw ()
   (let* ((owner (generate-new-buffer " *hey-owner*"))
          (stdout (generate-new-buffer " *hey-throw-out*"))
@@ -565,18 +594,22 @@ the retry instruction."
             (should (= (length failures) 3)))
         (when (buffer-live-p owner) (kill-buffer owner))))))
 
-(ert-deftest hey-cli-transport-rejects-working-directory-below-repository ()
-  (hey-test-with-fake '(:scenario "success")
-    (let ((owner (generate-new-buffer " *hey-owner*")) failure
-          (hey-working-directory (expand-file-name "test/unsafe-cwd" hey-test-root)))
-      (unwind-protect
-          (progn
-            (should-not
-             (hey-cli-test--start-version
-              owner (lambda (_value) (ert-fail "Unsafe cwd succeeded"))
-              (lambda (error) (setq failure error))))
-            (should (eq (hey-error-category failure) 'configuration)))
-        (when (buffer-live-p owner) (kill-buffer owner))))))
+(ert-deftest hey-cli-transport-rejects-project-directories-before-creation ()
+  "Reject project-local configuration without creating a working directory."
+  (dolist (marker '(".git" ".hey/config.json"))
+    (hey-test-with-fake '(:scenario "success")
+      (with-temp-buffer
+        (let ((file (expand-file-name marker (file-name-directory hey-test-record-file)))
+              failure)
+          (make-directory (file-name-directory file) t)
+          (write-region "" nil file nil 'silent)
+          (should-not
+           (hey-cli-test--start-version
+            (current-buffer) (lambda (_value) (ert-fail "Unsafe cwd succeeded"))
+            (lambda (error) (setq failure error))))
+          (should (eq (hey-error-category failure) 'configuration))
+          (should-not (file-exists-p hey-working-directory))
+          (should-not (file-exists-p hey-test-record-file)))))))
 
 (ert-deftest hey-cli-working-directory-rejects-final-symlink-without-chmod ()
   (let* ((temporary-root (make-temp-file "hey-cwd-symlink-test-" t))
@@ -610,10 +643,16 @@ the retry instruction."
   (let* ((temporary-root (make-temp-file "hey-cwd-owner-test-" t))
          (hey-working-directory
           (file-name-as-directory (expand-file-name "neutral" temporary-root)))
-         (actual-uid (user-uid)))
+         (parent (file-name-as-directory (file-truename temporary-root)))
+         (attributes (symbol-function 'file-attributes)))
     (unwind-protect
-        (cl-letf (((symbol-function 'user-uid)
-                   (lambda () (+ actual-uid 10000))))
+        ;; Root is trusted even when the test runs as another user.
+        (cl-letf (((symbol-function 'file-attributes)
+                   (lambda (file &optional format)
+                     (let ((attrs (funcall attributes file format)))
+                       (when (and (equal file parent) (eq format 'integer))
+                         (setf (nth 2 attrs) (1+ (user-uid))))
+                       attrs))))
           (should-error (hey-cli--prepare-working-directory))
           (should-not (file-exists-p hey-working-directory)))
       (when (file-directory-p temporary-root)

@@ -294,10 +294,10 @@ a named operation, never the private process primitive."
     (apply (or override operation) arguments)))
 
 (defun hey--cancel-request ()
-  "Cancel the current request, if any, without surfacing cleanup errors."
-  (when hey--request
-    (ignore-errors (hey-cli-cancel-request hey--request))
-    (setq hey--request nil)))
+  "Detach and cancel the current request, if any."
+  (when-let* ((request hey--request))
+    (setq hey--request nil)
+    (hey-cli-cancel-request request)))
 
 (defun hey--next-generation ()
   "Cancel existing work and return the next request generation."
@@ -454,7 +454,7 @@ cell's help text, except when the cell already carries its own help text."
 (defun hey--prepare-date-cache (now)
   "Prepare date cells for NOW and return non-nil when their context changed."
   (let ((context (list (and hey--source (hey-source-key hey--source))
-                       (and now (format-time-string "%Y-%m-%d %Z %z" now))
+                       (and now (format-time-string "%F %Z %z" now))
                        hey--time-zone-generation (getenv "TZ") system-time-locale
                        (getenv "LC_ALL") (getenv "LC_TIME") (getenv "LANG"))))
     (prog1 (not (equal context hey--date-context))
@@ -551,7 +551,7 @@ cell's help text, except when the cell already carries its own help text."
 (defun hey--last-row ()
   "Move point to the last real posting row, when one exists."
   (goto-char (point-max))
-  (while (and (> (line-number-at-pos) 1) (null (tabulated-list-get-id)))
+  (while (and (not (bobp)) (null (tabulated-list-get-id)))
     (forward-line -1)))
 
 (defun hey--insert-footer-line (text)
@@ -614,10 +614,14 @@ Rebuild the table if its columns or date context changed while fetching."
   "Render cached state, preserving identity when PRESERVE-POINT is non-nil.
 
 When WIDTH is non-nil, use it for responsive column selection."
-  (let ((identity (and preserve-point (tabulated-list-get-id)))
-        (line (line-number-at-pos))
-        (column (current-column))
-        (inhibit-read-only t))
+  (let* ((identity (and preserve-point (tabulated-list-get-id)))
+         ;; Only count lines when the selected posting has disappeared.
+         (fallback (and identity
+                        (not (gethash identity (hey--posting-index-by-key
+                                                (hey--index-postings hey--records))))
+                        (count-lines (point-min) (line-beginning-position))))
+         (column (current-column))
+         (inhibit-read-only t))
     (setq hey--count-cache nil)
     (unless hey--records (setq hey--posting-index nil))
     (hey--configure-columns width)
@@ -630,18 +634,15 @@ When WIDTH is non-nil, use it for responsive column selection."
           hey--rendered-columns-key hey--columns-key)
     (hey--render-list-footer)
     (cond
-     ((and identity (equal identity (tabulated-list-get-id))) nil)
-     (identity
+     (fallback
       (goto-char (point-min))
-      (let ((found nil))
-        (while (and (not found) (not (eobp)))
-          (if (equal identity (tabulated-list-get-id))
-              (setq found t)
-            (forward-line 1)))
-        (unless found
-          (goto-char (point-min))
-          (forward-line (1- (max 1 line)))
-          (move-to-column column))))
+      (forward-line fallback)
+      (move-to-column column))
+     (identity
+      (unless (equal identity (tabulated-list-get-id))
+        (goto-char (point-min))
+        (while (and (not (eobp)) (not (equal identity (tabulated-list-get-id))))
+          (forward-line 1))))
      (hey--records (hey--first-row))
      (t (goto-char (point-min)) (forward-line 1)))))
 
@@ -741,7 +742,7 @@ Omit lower-priority elements as the window narrows."
         (list account source shown state
               (when hey--last-refreshed
                 (hey--header-element
-                 (format-time-string "updated %H:%M" hey--last-refreshed)
+                 (format-time-string "updated %R" hey--last-refreshed)
                  'hey-header-updated-face))))
        ('medium (list account source shown state))
        ('narrow (list source shown state))
@@ -878,7 +879,7 @@ Use the symbol `feed' for an automatic append during the initial Feed read."
       (setq hey--mark-read-status nil))
     (setq hey--loading t
           hey--error nil
-          hey--stale (and (not append) (not (null hey--records))))
+          hey--stale (and (not append) (consp hey--records)))
     ;; A fresh read bounds retained date cells to the new snapshot.
     (unless append (setq hey--date-cache nil))
     (hey--update-list-status)
@@ -927,13 +928,13 @@ Use the symbol `feed' for an automatic append during the initial Feed read."
                  (when (hey--commit-p buffer source-key generation)
                    (with-current-buffer buffer
                      (setq hey--loading nil
-                           hey--stale (not (null hey--records))
+                           hey--stale (consp hey--records)
                            hey--error error
                            hey--request nil)
                      (hey--update-list-status))))))
       (error
        (setq hey--loading nil
-             hey--stale (not (null hey--records))
+             hey--stale (consp hey--records)
              hey--error
              (make-hey-error :category 'configuration
                              :message (error-message-string error-data))
@@ -1180,7 +1181,7 @@ INTENT is `same-window' or `other-window'.  Return the selected window."
                          hey--request nil)
                    (if (null choices)
                        (progn
-                         (setq hey--stale (not (null hey--records))
+                         (setq hey--stale (consp hey--records)
                                hey--error
                                (make-hey-error
                                 :category 'empty-inventory
@@ -1195,7 +1196,7 @@ INTENT is `same-window' or `other-window'.  Return the selected window."
              (when (hey--commit-p buffer source-key generation)
                (with-current-buffer buffer
                  (setq hey--loading nil
-                       hey--stale (not (null hey--records))
+                       hey--stale (consp hey--records)
                        hey--error error hey--request nil)
                  (hey--update-list-status))))))))
 
@@ -1253,7 +1254,7 @@ INTENT is `same-window' or `other-window'.  Return the selected window."
                    (setq hey--loading nil hey--request nil)
                    (if (null choices)
                        (progn
-                         (setq hey--stale (not (null hey--records))
+                         (setq hey--stale (consp hey--records)
                                hey--error
                                (make-hey-error
                                 :category 'empty-inventory
@@ -1270,7 +1271,7 @@ INTENT is `same-window' or `other-window'.  Return the selected window."
              (when (hey--commit-p buffer source-key generation)
                (with-current-buffer buffer
                  (setq hey--loading nil
-                       hey--stale (not (null hey--records))
+                       hey--stale (consp hey--records)
                        hey--error error hey--request nil)
                  (hey--update-list-status))))))))
 
@@ -1299,7 +1300,7 @@ INTENT is `same-window' or `other-window'.  Return the selected window."
     (forward-line 1)
     (while (and (not (eobp)) (null (tabulated-list-get-id)))
       (forward-line 1))
-    (when (null (tabulated-list-get-id))
+    (unless (tabulated-list-get-id)
       (goto-char start)
       (user-error "No next HEY row"))))
 
@@ -1308,9 +1309,9 @@ INTENT is `same-window' or `other-window'.  Return the selected window."
   (interactive)
   (let ((start (point)))
     (forward-line -1)
-    (while (and (> (line-number-at-pos) 1) (null (tabulated-list-get-id)))
+    (while (and (not (bobp)) (null (tabulated-list-get-id)))
       (forward-line -1))
-    (when (null (tabulated-list-get-id))
+    (unless (tabulated-list-get-id)
       (goto-char start)
       (user-error "No previous HEY row"))))
 
@@ -2063,7 +2064,7 @@ WARNINGS are the warnings rendered with PREVIOUS."
 (defun hey-next-entry ()
   "Move to the next package-owned HEY entry boundary."
   (interactive)
-  (let ((next (and (< (point) (point-max))
+  (let ((next (and (not (eobp))
                    (text-property-any (1+ (point)) (point-max)
                                       'hey-entry-start t))))
     (if next (goto-char next) (user-error "No next HEY entry"))))
@@ -2095,18 +2096,18 @@ Scan balanced parentheses to include any nested destination parentheses."
      (t part))))
 
 (defconst hey--markdown-angle-uri-regexp
-  (rx "<" (group alpha (** 1 31 (any alnum "+.-")) ":"
-                (+ (not (any "<> \t\n\r")))) ">")
+  (rx "<" (group alpha (** 1 31 (in alnum "+.-")) ":"
+                (+ (not (in "<> \t\n\r")))) ">")
   "Match a URI delimited by literal angle brackets.")
 
 (defconst hey--markdown-prose-escape-regexp
-  (rx "\\" (group (any "\\`*_~[]<>|")))
+  (rx "\\" (group (in "\\`*_~[]<>|")))
   "Match punctuation escaped by the HEY CLI in Markdown prose.")
 
 (defconst hey--markdown-prose-uri-regexp
-  (rx (or line-start (any " \t(\"'"))
+  (rx (or line-start (in " \t(\"'"))
       (group "http" (? "s") "://"
-             (+ (or (not (any "][<>\"`\\ \t\n\r"))
+             (+ (or (not (in "][<>\"`\\ \t\n\r"))
                     (regexp hey--markdown-prose-escape-regexp)))))
   "Match a bare web URI in HEY Markdown prose.")
 
@@ -2575,12 +2576,14 @@ Use ENTRIES as a message ID table when non-nil."
                      (hey--attachment-save-state
                       buffer token "Attachment download did not complete."))))
          handed-off)
-    (setq hey--attachment-save-token token
-          hey--attachment-save-status "Saving attachment…")
-    (force-mode-line-update)
     (unwind-protect
         (progn
+          (setq hey--attachment-save-token token
+                hey--attachment-save-status "Saving attachment…")
+          (force-mode-line-update)
           (message "%s" hey--attachment-save-status)
+          ;; The save operation owns FINISH even if setup exits nonlocally.
+          (setq handed-off t)
           (setq hey--attachment-save-request
                 (hey--call
                  'hey-cli-attachment-save account id staged
@@ -2610,8 +2613,7 @@ Use ENTRIES as a message ID table when non-nil."
                  (lambda (error)
                    (hey--attachment-save-state
                     buffer token (hey--attachment-download-error error)))
-                 finish))
-          (setq handed-off t))
+                 finish)))
       (unless handed-off
         (funcall finish)
         (hey--attachment-save-state buffer token "Attachment download failed.")))))

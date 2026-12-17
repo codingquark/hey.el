@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Keep temporary attachment files until the download process stops, even
+  when setup fails and Emacs cannot stop the process immediately.
+- Avoid counting lines during row navigation and when the selected posting
+  survives a refresh.
+- Reject working directories inside Git or HEY projects before creating
+  missing directories.
+
 ## 0.4.0 - 2026-11-19
 
 - Start tracking window size and time zone changes when a HEY list opens.

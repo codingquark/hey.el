@@ -457,7 +457,7 @@
         (should-not calls)
         (let ((hey--layout 'wide))
           (should (string-match-p "updated 11:00" (hey--status-header))))
-        (should (equal calls (list (list "updated %H:%M" hey--last-refreshed))))))))
+        (should (equal calls (list (list "updated %R" hey--last-refreshed))))))))
 
 (ert-deftest hey-ui-status-header-state-face-preserves-severity-precedence ()
   "Let a failure outrank a partial-result warning in the header state."
@@ -1927,6 +1927,15 @@ Default SUBJECT to the synthetic subject; an empty string omits it."
           (should-not messages)
           (should-not hey--echoed-url))))))
 
+(ert-deftest hey-ui-cancellation-detaches-request-on-error ()
+  "Surface cancellation errors without retaining a stale request."
+  (with-temp-buffer
+    (setq hey--request 'pending)
+    (cl-letf (((symbol-function 'hey-cli-cancel-request)
+               (lambda (_request) (error "Synthetic cancellation failure"))))
+      (should-error (hey--cancel-request))
+      (should-not hey--request))))
+
 (ert-deftest hey-ui-cancellation-invalidates-callback-before-delivery ()
   "Keep synchronous cancellation callbacks out of the next refresh."
   (hey-test-with-list
@@ -1993,6 +2002,24 @@ Default SUBJECT to the synthetic subject; an empty string omits it."
     (setq hey--records (plist-get result :value)
           hey--source (plist-get result :source)))
   (hey--render-list))
+
+(ert-deftest hey-ui-list-restores-row-when-selected-posting-disappears ()
+  "Preserve the row and column when a refresh replaces the selected posting."
+  (hey-test-with-list
+    (hey-list-test--load (list (hey-test--posting 1 11 "First")
+                              (hey-test--posting 2 12 "Second")) "more")
+    (hey--last-row)
+    (should (equal (tabulated-list-get-id) '("101" "2")))
+    (move-to-column 8)
+    (setq hey--records (hey-test--records-from
+                        (hey-test--posting 1 11 "First")
+                        (hey-test--posting 3 13 "Replacement")))
+    (hey--render-list t)
+    (should (equal (tabulated-list-get-id) '("101" "3")))
+    (should (= (current-column) 8))
+    (hey-previous-row)
+    (should (equal (tabulated-list-get-id) '("101" "1")))
+    (should-error (hey-previous-row) :type 'user-error)))
 
 (defun hey-list-test--ids ()
   "Return the composite identities of all displayed rows."

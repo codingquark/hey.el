@@ -376,6 +376,44 @@
                                  #'ignore #'ignore (lambda () (cl-incf count))))
       (should (= count 1)))))
 
+(ert-deftest hey-attachment-save-waits-for-exit-after-failed-setup-and-stop ()
+  "Keep staging until the writer exits, even if setup quits."
+  (dolist (reason '(error quit))
+    (hey-attachment-test--with-save "attachment-delay"
+      (let ((spawn (symbol-function 'make-process))
+            (stop (symbol-function 'delete-process))
+            (timer (symbol-function 'run-at-time))
+            child escaped)
+        (unwind-protect
+            (progn
+              (cl-letf (((symbol-function 'make-process)
+                         (lambda (&rest args) (setq child (apply spawn args))))
+                        ((symbol-function 'delete-process)
+                         (lambda (process)
+                           (if (eq process child)
+                               (error "Synthetic stop failure")
+                             (funcall stop process))))
+                        ((symbol-function 'run-at-time)
+                         (lambda (time repeat function &rest args)
+                           (if (eq function #'hey-cli--timeout)
+                               (signal reason '("Synthetic timer failure"))
+                             (apply timer time repeat function args)))))
+                (condition-case nil
+                    (hey--start-attachment-save (hey-attachment-test--file)
+                                                destination)
+                  (quit (setq escaped t))))
+              (should (eq escaped (eq reason 'quit)))
+              (should (process-live-p child))
+              (should (= 1 (length (hey-attachment-test--staging))))
+              ;; Cover both a normal exit with a valid result and a signal.
+              (when escaped (delete-process child))
+              (hey-test-await (lambda () (not (hey-attachment-test--staging))) 4)
+              (should-not (process-live-p child))
+              (unless escaped (should (zerop (process-exit-status child))))
+              (should-not hey--attachment-save-token)
+              (should-not (file-exists-p destination)))
+          (when (process-live-p child) (delete-process child)))))))
+
 (ert-deftest hey-attachment-save-late-callback-cannot-publish ()
   (hey-attachment-test--with-save "attachment-save"
     (let (complete finalize staged)
